@@ -1,5 +1,6 @@
 """Search bot: web search -> har site visit -> content milte hi dikhao."""
 import ipaddress, json, re, socket
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler
 from urllib.parse import parse_qs, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
@@ -69,26 +70,49 @@ def visit(url):
         print("Skip:", url, e)
     return {"files": [], "players": [], "image": ""}
 
-def search(q, kind):
+def run(job):
     from ddgs import DDGS
-    jobs = [("images", q)] if kind == "images" else [("videos", q), ("text", q + " video")]
-    out, seen = [], set()
-    for method, words in jobs:
-        extra = {"backend": "google,brave,bing,duckduckgo,yahoo,mojeek"} if method == "text" else {}
-        try:
-            found = getattr(DDGS(timeout=8), method)(words, max_results=25, safesearch="on", **extra)
-        except Exception as e:
-            print("Search error:", method, e)
-            continue
+    method, words, page = job
+    extra = {"backend": "google,brave,bing,duckduckgo,yahoo,mojeek"} if method == "text" else {}
+    try:
+        return method, list(getattr(DDGS(timeout=8), method)(
+            words, max_results=50, page=page, safesearch="on", **extra))
+    except Exception as e:
+        print("Search error:", job, e)
+        return method, []
+
+def search(q, kind):
+    if kind == "images":
+        jobs = [("images", q, p) for p in (1, 2)]
+    else:
+        extras = ["video", "video download", "hd video", "status video", "free stock video",
+                  "video clips", "video song", "footage"]
+        jobs = [("videos", q, 1), ("videos", q, 2)]
+        jobs += [("text", q + " " + x, p) for x in extras for p in (1, 2)]
+    with ThreadPoolExecutor(6) as pool:
+        batches = list(pool.map(run, jobs))
+    out, seen, sites = [], set(), {}
+    pages = 0
+    for method, found in batches:
         for x in found:
             url = x.get("content") or x.get("href") or x.get("url")
-            if not web(url) or "wikipedia.org" in url or (url in seen and method != "images"):
+            full = x.get("image", "")
+            key = full if method == "images" else url
+            if not web(url) or "wikipedia.org" in url or key in seen:
                 continue
-            seen.add(url)
+            seen.add(key)
+            if method == "text":
+                # ek site se 2 page tak, taaki zyada alag websites aayein
+                site = urlparse(url).netloc.removeprefix("www.")
+                if sites.get(site, 0) >= 2 or pages >= 90:
+                    continue
+                sites[site] = sites.get(site, 0) + 1
+                pages += 1
             thumbs = x.get("images") or {}
-            out.append({"url": url, "title": x.get("title") or url, "full": x.get("image", ""),
+            out.append({"url": url, "title": x.get("title") or url, "full": full,
                         "thumb": x.get("thumbnail") or thumbs.get("medium", ""),
                         "visit": method == "text"})
+    print("Results:", len(out), "websites:", len(sites))
     return out
 
 PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -129,7 +153,7 @@ const queue=list.filter(r=>r.visit),total=queue.length;let done=0;
 list.filter(r=>!r.visit).forEach(r=>$("out").append(card(r)));
 const status=()=>$("s").textContent=!list.length?"Kuch nahi mila. Dobara try karo.":done<total?"Websites check ho rahi hain: "+done+"/"+total:"Ho gaya.";
 status();
-await Promise.all([1,2,3,4].map(async()=>{
+await Promise.all([1,2,3,4,5,6,7,8].map(async()=>{
 while(queue.length&&id===run){
 const r=queue.shift();let m=null;
 try{m=await get({api:"visit",url:r.url})}catch{}
