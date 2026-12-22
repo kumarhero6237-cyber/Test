@@ -81,39 +81,31 @@ def run(job):
         print("Search error:", job, e)
         return method, []
 
-def search(q, kind):
+WORDS = ["video", "video download", "hd video", "status video", "free stock video", "video clips",
+         "video song", "footage", "new video", "short video", "mp4", "full video", "whatsapp status",
+         "celebration video", "festival video"]
+ROUNDS = len(WORDS) * 3  # har shabd ke 3 pages
+
+def search(q, kind, n):
+    """Ek round = chhota batch, taaki timeout aur block kam ho."""
     if kind == "images":
-        jobs = [("images", q, p) for p in (1, 2)]
+        jobs = [("images", q, n + 1)]
     else:
-        extras = ["video", "video download", "hd video", "status video", "free stock video",
-                  "video clips", "video song", "footage"]
-        jobs = [("videos", q, 1), ("videos", q, 2)]
-        jobs += [("text", q + " " + x, p) for x in extras for p in (1, 2)]
-    with ThreadPoolExecutor(6) as pool:
-        batches = list(pool.map(run, jobs))
-    out, seen, sites = [], set(), {}
-    pages = 0
-    for method, found in batches:
+        page, w = divmod(n, len(WORDS))
+        jobs = [("text", q + " " + WORDS[w], page + 1)]
+        if n < 5:
+            jobs.append(("videos", q, n + 1))
+    out = []
+    for method, found in map(run, jobs):
         for x in found:
             url = x.get("content") or x.get("href") or x.get("url")
-            full = x.get("image", "")
-            key = full if method == "images" else url
-            if not web(url) or "wikipedia.org" in url or key in seen:
+            if not web(url) or "wikipedia.org" in url:
                 continue
-            seen.add(key)
-            if method == "text":
-                # ek site se 2 page tak, taaki zyada alag websites aayein
-                site = urlparse(url).netloc.removeprefix("www.")
-                if sites.get(site, 0) >= 2 or pages >= 90:
-                    continue
-                sites[site] = sites.get(site, 0) + 1
-                pages += 1
             thumbs = x.get("images") or {}
-            out.append({"url": url, "title": x.get("title") or url, "full": full,
+            out.append({"url": url, "title": x.get("title") or url, "full": x.get("image", ""),
                         "thumb": x.get("thumbnail") or thumbs.get("medium", ""),
                         "visit": method == "text"})
-    print("Results:", len(out), "websites:", len(sites))
-    return out
+    return {"items": out, "last": n + 1 >= (10 if kind == "images" else ROUNDS)}
 
 PAGE = """<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Search Bot</title>
@@ -123,7 +115,7 @@ input,select,button{font:inherit;padding:.5rem}a{display:inline-block;margin-rig
 <h1>Search Bot</h1>
 <form id="f"><input id="q" placeholder="Holi video" required>
 <select id="k"><option value="videos">Video</option><option value="images">Photo</option></select>
-<button>Search</button></form><p id="s"></p><div id="out"></div>
+<button>Search</button> <button type="button" id="stop">Stop</button></form><p id="s"></p><div id="out"></div>
 <script>
 const $=i=>document.getElementById(i);let run=0;
 const el=(tag,props)=>Object.assign(document.createElement(tag),props);
@@ -144,23 +136,41 @@ files.forEach(u=>c.append(el("video",{src:u,controls:true,preload:"metadata"}),l
 if(!players.length&&!files.length&&ok(img))c.append(el("img",{src:img,loading:"lazy"}));
 if(ok(r.full))c.append(link("Full photo",r.full));
 c.append(link("Page kholo",r.url));return c}
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+$("stop").onclick=()=>{run++;$("s").textContent+=" (roka gaya)"};
 $("f").onsubmit=async e=>{
-e.preventDefault();const id=++run;$("out").replaceChildren();$("s").textContent="Search ho raha hai…";
-let list;
-try{list=await get({api:"search",q:$("q").value,type:$("k").value})}catch{if(id===run)$("s").textContent="Search fail hua. Dobara try karo.";return}
+e.preventDefault();const id=++run,q=$("q").value,type=$("k").value;
+$("out").replaceChildren();
+const seen=new Set(),sites={},queue=[];
+let round=0,empty=0,total=0,sitesDone=0,searching=true;
+const status=t=>$("s").textContent=(t||(searching?"Search jaari hai":"Ho gaya"))+" — "+total+" results, "+sitesDone+" websites check";
+const worker=async()=>{
+while(id===run&&(searching||queue.length)){
+const r=queue.shift();if(!r){await wait(500);continue}
+let m=null;try{m=await get({api:"visit",url:r.url})}catch{}
 if(id!==run)return;
-const queue=list.filter(r=>r.visit),total=queue.length;let done=0;
-list.filter(r=>!r.visit).forEach(r=>$("out").append(card(r)));
-const status=()=>$("s").textContent=!list.length?"Kuch nahi mila. Dobara try karo.":done<total?"Websites check ho rahi hain: "+done+"/"+total:"Ho gaya.";
+sitesDone++;total++;
+const c=card(r,m);m&&(m.files.length||m.players.length)?$("out").prepend(c):$("out").append(c);status()}};
+const workers=[1,2,3,4,5,6].map(worker);
 status();
-await Promise.all([1,2,3,4,5,6,7,8].map(async()=>{
-while(queue.length&&id===run){
-const r=queue.shift();let m=null;
-try{m=await get({api:"visit",url:r.url})}catch{}
+while(id===run&&searching){
+if(queue.length>20){await wait(1000);continue}
+let data=null;try{data=await get({api:"search",q,type,round})}catch{}
 if(id!==run)return;
-done++;
-const found=m&&(m.files.length||m.players.length);
-const c=card(r,m);found?$("out").prepend(c):$("out").append(c);status()}}))};
+let fresh=0;
+for(const r of data?data.items:[]){
+const key=type==="images"?r.full:r.url;
+if(!key||seen.has(key))continue;
+seen.add(key);
+if(r.visit){const h=new URL(r.url).hostname;sites[h]=(sites[h]||0)+1;if(sites[h]>5)continue;queue.push(r)}
+else{$("out").append(card(r));total++}
+fresh++}
+empty=fresh?0:empty+1;round++;
+if((data&&data.last)||empty>=8)searching=false;
+status();
+if(searching)await wait(fresh?800:3000)}
+searching=false;await Promise.all(workers);
+if(id===run)status(total?"Ho gaya":"Kuch nahi mila")};
 </script>"""
 
 class handler(BaseHTTPRequestHandler):
@@ -168,7 +178,7 @@ class handler(BaseHTTPRequestHandler):
         a = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
         kind = "text/html"
         if a.get("api") == "search":
-            body, kind = json.dumps(search(a.get("q", "").strip(), a.get("type", "videos"))), "application/json"
+            body, kind = json.dumps(search(a.get("q", "").strip(), a.get("type", "videos"), int(a["round"]) if a.get("round", "").isdigit() else 0)), "application/json"
         elif a.get("api") == "visit":
             body, kind = json.dumps(visit(a.get("url", ""))), "application/json"
         else:
